@@ -46,6 +46,8 @@ UPN of the top leader(s), who may have no manager. Default: the root of the larg
 Service plan that marks a user as Copilot licensed. Default M365_COPILOT_APPS (in the Microsoft 365 Copilot product).
 .PARAMETER SkipLicenseCheck
 Skip the Copilot license count (no LicenseAssignment.Read.All needed).
+.PARAMETER VivaMinTeamSize
+Minimum team size in Viva Insights Manager settings (lowest allowed and default is 5). Teams below it get no manager insights.
 .PARAMETER MinTeamSize
 Minimum team size for manager access. Business Analytics documents 10; lowest allowed here is 5.
 .PARAMETER MinGroupSize
@@ -70,6 +72,7 @@ param(
     [string[]]$TopLeaderUpn = @(),
     [string]$CopilotPlanName = "M365_COPILOT_APPS",
     [switch]$SkipLicenseCheck,
+    [ValidateRange(5, 10000)][int]$VivaMinTeamSize = 5,
     [ValidateRange(5, 10000)][int]$MinTeamSize = 10,
     [ValidateRange(5, 10000)][int]$MinGroupSize = 10,
     [ValidateSet("Global", "USGov", "USGovDoD")][string]$Environment,
@@ -82,6 +85,7 @@ $coverageTarget = 0.95      # ManagerId validity threshold in Viva Insights
 $lowQuality = 0.30          # below this an attribute is low quality
 $minCopilotLicenses = 50    # Business Analytics prerequisite
 $topLayers = 3              # leaders in the top three layers get tenant-level access
+$flatShare = 0.05           # script heuristic: top layers above this share of users suggests a flat or incomplete hierarchy
 
 function Select-Cloud {
     if ($Environment) { return $Environment }
@@ -294,6 +298,8 @@ $leaders = @($employees | Where-Object { $mainRoot -and $rootOf[$_.id] -eq $main
         @{ n = "DirectReports"; e = { [int]$directs[$_.id] } },
         @{ n = "TeamSize"; e = { [int]$teamTotal[$_.id] } },
         @{ n = "ShareOfUsers"; e = { [math]::Round([int]$teamTotal[$_.id] / $employees.Count, 4) } },
+        @{ n = "MeetsVivaMinTeam"; e = { [int]$teamTotal[$_.id] -ge $VivaMinTeamSize } },
+        @{ n = "MeetsMinTeamSize"; e = { [int]$teamTotal[$_.id] -ge $MinTeamSize } },
         @{ n = "HasCopilot"; e = { $_.HasCopilot } })
 
 $issues = @($employees | Get-UserIssue)
@@ -316,6 +322,7 @@ $managers = @($directs.Keys | Where-Object { $byId[$_].accountEnabled } |
         @{ n = "DirectReports"; e = { $directs[$_] } },
         @{ n = "TeamSize"; e = { [int]$teamTotal[$_] } },
         @{ n = "CopilotTeamSize"; e = { [int]$teamCopilot[$_] } },
+        @{ n = "MeetsVivaMinTeam"; e = { [int]$teamTotal[$_] -ge $VivaMinTeamSize } },
         @{ n = "MeetsMinTeamSize"; e = { [int]$teamTotal[$_] -ge $MinTeamSize } },
         @{ n = "ManagerHasCopilot"; e = { $byId[$_].HasCopilot } } |
     Sort-Object TeamSize -Descending)
@@ -334,7 +341,16 @@ $loops = @($issues | Where-Object Check -eq "Reporting loop").Count
 $otherRoots = @($roots | Where-Object { -not $_.IsDesignatedTopLeader }).Count
 $mainShare = if ($rootGroups) { $rootGroups[0].Count / $employees.Count } else { 0 }
 $copilotUsers = @($employees | Where-Object HasCopilot).Count
+$eligibleAll = @($managers | Where-Object MeetsMinTeamSize).Count
+$underViva = @($managers | Where-Object { -not $_.MeetsVivaMinTeam }).Count
+$underBA = @($managers | Where-Object { -not $_.MeetsMinTeamSize }).Count
 $eligible = @($managers | Where-Object { $_.MeetsMinTeamSize -and -not ($_.ManagerUserPrincipalName -in $leaders.userPrincipalName) }).Count
+# Assumption, not documented for Business Analytics: people with fewer than MinTeamSize - 1 reports
+# (team smaller than the minimum) don't get leader access, the same way small teams are excluded for managers.
+$leaderQualified = @($leaders | Where-Object MeetsMinTeamSize).Count
+$leaderShare = $leaderQualified / $employees.Count
+$depth = (@($employees | Where-Object { $level.ContainsKey($_.id) } | Group-Object { [math]::Min($level[$_.id], 6) } | Sort-Object { [int]$_.Name } |
+    ForEach-Object { "L{0}{1}={2}" -f $_.Name, $(if ($_.Name -eq "6") { "+" } else { "" }), $_.Count })) -join ", "
 
 Write-Host "`n===== Agent 365 Business Analytics org data readiness (Entra ID source) =====" -ForegroundColor Cyan
 Write-Check $(if ($Environment -eq "Global") { "PASS" } else { "WARN" }) "Cloud" "$Environment (US Government cloud availability isn't confirmed)"
@@ -348,8 +364,11 @@ Write-Check $(if ($managerCoverage -ge $coverageTarget) { "PASS" } else { "FAIL"
 Write-Check $(if ($missing) { "WARN" } else { "PASS" }) "Missing managers" $missing
 Write-Check $(if ($stale) { "FAIL" } else { "PASS" }) "Disabled, guest, self or non-user managers" $stale
 Write-Check $(if ($loops) { "FAIL" } else { "PASS" }) "Users inside a reporting loop" $loops
-Write-Check INFO "Tenant-level access (top $topLayers layers)" "$($leaders.Count) people; check TopThreeLayers.csv against the real leadership team"
-Write-Check INFO "Manager access (own organization)" "$eligible other managers have a team of at least $MinTeamSize (manager included)"
+Write-Check INFO "Hierarchy depth" "$depth"
+Write-Check $(if ($leaderShare -le $flatShare) { "PASS" } else { "WARN" }) "Tenant-level access (top $topLayers layers)" ("{0} of {1} people have a team of at least {2} ({3:P1} of users); above {4:P0} suggests a flat or incomplete hierarchy. Check TopThreeLayers.csv" -f $leaderQualified, $leaders.Count, $MinTeamSize, $leaderShare, $flatShare)
+Write-Check $(if ($underViva) { "WARN" } else { "PASS" }) "Managers under $VivaMinTeamSize (Viva Insights)" "$underViva of $($managers.Count) managers have a team smaller than $VivaMinTeamSize (manager included); they get no manager insights in Viva Insights"
+Write-Check $(if ($underBA) { "WARN" } else { "PASS" }) "Managers under $MinTeamSize (Business Analytics)" ("{0} of {1} managers have a team smaller than {2}; {3} of them are between {4} and {5}, so they qualify in Viva Insights but not in Business Analytics" -f $underBA, $managers.Count, $MinTeamSize, ($underBA - $underViva), $VivaMinTeamSize, ($MinTeamSize - 1))
+Write-Check INFO "Manager access (own organization)" "$eligibleAll managers have a team of at least $MinTeamSize (manager included); $eligible of them sit below the top $topLayers layers"
 Write-Check $(if ($departmentCoverage -ge $coverageTarget) { "PASS" } elseif ($departmentCoverage -ge $lowQuality) { "WARN" } else { "FAIL" }) "Department (Organization)" ("{0:P1}; {1} values; {2} under {3} people; {4} case/space variants" -f $departmentCoverage, $departments.Count, @($departments | Where-Object BelowMinGroupSize).Count, $MinGroupSize, $variants.Count)
 Write-Check INFO "Other attributes" "Job function, level, country and similar come only from an org data upload; partitions and filters can use them"
 Write-Check $(if ($withMail -eq $employees.Count) { "PASS" } else { "WARN" }) "Mail address" "$withMail of $($employees.Count)"
@@ -379,12 +398,17 @@ Get-Date | Select-Object @{ n = "RunDate"; e = { $_.ToString("s") } },
     @{ n = "UsersInLoops"; e = { $loops } },
     @{ n = "HierarchyRoots"; e = { $roots.Count } },
     @{ n = "TopThreeLayers"; e = { $leaders.Count } },
+    @{ n = "TopThreeLayersMeetingMinTeam"; e = { $leaderQualified } },
     @{ n = "Agent365Assigned"; e = { if ($agent365) { $agent365.consumedUnits } else { 0 } } },
     @{ n = "DepartmentCoverage"; e = { [math]::Round($departmentCoverage, 4) } },
     @{ n = "UniqueDepartments"; e = { $departments.Count } },
     @{ n = "DepartmentVariants"; e = { $variants.Count } },
     @{ n = "UsersWithMail"; e = { $withMail } },
-    @{ n = "ManagersMeetingMinTeam"; e = { $eligible } },
+    @{ n = "Managers"; e = { $managers.Count } },
+    @{ n = "ManagersUnderVivaMinTeam"; e = { $underViva } },
+    @{ n = "ManagersUnderMinTeam"; e = { $underBA } },
+    @{ n = "ManagersMeetingMinTeam"; e = { $eligibleAll } },
+    @{ n = "VivaMinTeamSize"; e = { $VivaMinTeamSize } },
     @{ n = "MinTeamSize"; e = { $MinTeamSize } } |
     Export-Csv (Join-Path $OutputFolder "Summary.csv") -Encoding UTF8
 
