@@ -1,5 +1,5 @@
 <#PSScriptInfo
-.VERSION 2026.10
+.VERSION 2026.12
 .GUID 18bf582a-f85b-4a87-8f60-e52845ca1c08
 .AUTHOR Chad Cox
     https://blogs.technet.microsoft.com/chadcox/
@@ -63,6 +63,8 @@ function Add-TorLocation {
     (Invoke-MgGraphRequest -Uri "$script:Graph/identity/conditionalAccess/namedLocations" -Method POST -Body $body -ContentType "application/json" -OutputType PSObject).id
 }
 
+$graphExplorerAppId = "de8bc8b5-d9f9-48b1-a8ad-b748da725064"
+
 function Import-Policy {
     [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(ValueFromPipeline)]$Policy)
@@ -70,7 +72,13 @@ function Import-Policy {
         $name = "Report Only - $($Policy.displayName)"
         if (-not $PSCmdlet.ShouldProcess($name, "Create Conditional Access policy")) { return }
         if ($Policy.displayName -eq "All Users - Block Tor Exit Nodes") { $Policy.conditions.locations.includeLocations = @(Add-TorLocation) }
-        $body = $Policy | Select-Object @{ n = "displayName"; e = { $name } }, @{ n = "state"; e = { "enabledForReportingButNotEnforced" } }, conditions, grantControls, sessionControls |
+        # Graph Explorer isn't offered in the US Government clouds, so its app ID can't be used there.
+        if ($script:Environment -ne "Global" -and $Policy.conditions.applications.includeApplications) {
+            $Policy.conditions.applications.includeApplications = @($Policy.conditions.applications.includeApplications | Where-Object { $_ -ne $graphExplorerAppId })
+        }
+        # Drop the exported @odata annotations: they point at the commercial Graph URL and aren't part of a new policy.
+        $body = $Policy | Select-Object @{ n = "displayName"; e = { $name } }, @{ n = "state"; e = { "enabledForReportingButNotEnforced" } }, conditions,
+            @{ n = "grantControls"; e = { if ($_.grantControls) { $_.grantControls | Select-Object -Property * -ExcludeProperty "*@odata*" } } }, sessionControls |
             ConvertTo-Json -Depth 20
         try {
             Invoke-MgGraphRequest -Uri "$script:Graph/identity/conditionalAccess/policies" -Method POST -Body $body -ContentType "application/json" -ErrorAction Stop | Out-Null
